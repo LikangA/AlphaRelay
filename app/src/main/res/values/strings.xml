@@ -34,6 +34,12 @@
     <string name="filter_heif">HEIF</string>
     <string name="filter_video">视频</string>
 
+    <string name="menu_pull_videos">拉取全部视频</string>
+    <string name="no_videos">列表里没有视频文件</string>
+    <string name="pull_videos_start">开始拉取 %1$d 个视频，完成后可在相册播放</string>
+    <string name="video_loading">正在从相机拉取视频…（大文件会比较久）</string>
+    <string name="video_load_failed">视频拉取失败</string>
+    <string name="video_play_failed">视频播放失败，可导出后用系统相册播放</string>
     <string name="menu_refresh">刷新</string>
     <string name="menu_reconnect">重新连接</string>
     <string name="menu_auto">即拍即传</string>

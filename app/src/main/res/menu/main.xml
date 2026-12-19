@@ -8,6 +8,11 @@
         app:showAsAction="ifRoom" />
 
     <item
+        android:id="@+id/action_pull_videos"
+        android:title="@string/menu_pull_videos"
+        app:showAsAction="never" />
+
+    <item
         android:id="@+id/action_auto"
         android:checkable="true"
         android:title="@string/menu_auto"

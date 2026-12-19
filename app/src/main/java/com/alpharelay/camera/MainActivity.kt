@@ -481,19 +481,37 @@ class MainActivity : AppCompatActivity() {
     // ---------------- 预览 ----------------
 
     private fun preview(f: CameraFile) {
-        if (f.kind == FileKind.VIDEO) {
-            toast(getString(R.string.video_no_preview))
-            return
-        }
         // 缓存里的 handle 是上一次会话的，不能直接拿去读。
-        // 但这张图之前看过的话，预览 JPEG 还在手机上，直接打开就行。
-        if (fromCache && !PreviewCache.has(this, f)) {
-            pendingOpenName = f.name
-            toast(getString(R.string.pending_open))
-            loadFiles()
-            return
+        // 但这张图/这段视频之前看过的话，本地缓存还在手机上，直接打开就行。
+        if (fromCache) {
+            val ready = if (f.kind == FileKind.VIDEO) {
+                VideoCache.has(this, f)
+            } else {
+                PreviewCache.has(this, f)
+            }
+            if (!ready) {
+                pendingOpenName = f.name
+                toast(getString(R.string.pending_open))
+                loadFiles()
+                return
+            }
         }
         startActivity(PreviewActivity.intent(this, f))
+    }
+
+    /** 拉取当前列表里的全部视频：走和普通导出一样的队列与去重。 */
+    private fun pullVideos() {
+        if (fromCache) {
+            toast(getString(R.string.cache_wait))
+            return
+        }
+        val videos = allFiles.filter { it.kind == FileKind.VIDEO }
+        if (videos.isEmpty()) {
+            toast(getString(R.string.no_videos))
+            return
+        }
+        toast(getString(R.string.pull_videos_start, videos.size))
+        startExport(videos)
     }
 
     // ---------------- 菜单 ----------------
@@ -520,6 +538,10 @@ class MainActivity : AppCompatActivity() {
             }
             R.id.action_auto -> {
                 toggleAuto()
+                true
+            }
+            R.id.action_pull_videos -> {
+                pullVideos()
                 true
             }
             R.id.action_about -> {

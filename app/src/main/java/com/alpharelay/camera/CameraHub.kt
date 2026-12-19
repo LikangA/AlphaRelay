@@ -10,6 +10,7 @@ import android.os.ParcelFileDescriptor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -163,42 +164,42 @@ object CameraHub {
         return result
     }
 
-    /** 完整枚举：每 200 个文件回吐一次，界面可以边扫边显示。 */
-    suspend fun listFiles(onProgress: ((List<CameraFile>) -> Unit)? = null): List<CameraFile> =
-        withContext(dispatcher) {
-            val dev = device ?: return@withContext emptyList()
-            if (storageId == 0) return@withContext emptyList()
+    /** 完整枚举：每 200 个文件回吐一次；每个对象之间让出 USB 线程，缩略图请求可以插进来。 */
+    suspend fun listFiles(onProgress: ((List<CameraFile>) -> Unit)? = null): List<CameraFile> {
+        val roots = withContext(dispatcher) {
+            val dev = device
+            if (dev == null || storageId == 0) null else queryRoots(dev)
+        } ?: return emptyList()
 
-            val roots = queryRoots(dev) ?: return@withContext emptyList()
-            val out = ArrayList<CameraFile>(1024)
-            val seen = HashSet<Int>(1024)
-            scanCount = 0
-            scanAborted = false
-            scanStart = System.currentTimeMillis()
-            scanDeadline = scanStart + SCAN_BUDGET_MS
-            lastScanObject = ""
-            Diag.info("scan", "开始扫卡：根节点 ${roots.size} 个")
-            // handle 一般是按建档顺序递增的，倒着走能先碰到最新拍的那批，
-            // 这样「边扫边显示」和「优先缓存新照片预览」都从最新的开始。
-            for (handle in roots.reversed()) {
-                try {
-                    walkFiles(dev, handle, 0, seen, out, onProgress)
-                } catch (e: Exception) {
-                    // 一个根节点出问题不能拖垮整次扫描
-                    Diag.error("scan", "根节点 handle=$handle 扫描异常，跳过继续", e)
-                }
+        val out = ArrayList<CameraFile>(1024)
+        val seen = HashSet<Int>(1024)
+        scanCount = 0
+        scanAborted = false
+        scanStart = System.currentTimeMillis()
+        scanDeadline = scanStart + SCAN_BUDGET_MS
+        lastScanObject = ""
+        Diag.info("scan", "开始扫卡：根节点 ${roots.size} 个")
+        // handle 一般是按建档顺序递增的，倒着走能先碰到最新拍的那批，
+        // 这样「边扫边显示」和「优先缓存新照片预览」都从最新的开始。
+        for (handle in roots.reversed()) {
+            try {
+                walkFiles(handle, 0, seen, out, onProgress)
+            } catch (e: Exception) {
+                // 一个根节点出问题不能拖垮整次扫描
+                Diag.error("scan", "根节点 handle=$handle 扫描异常，跳过继续", e)
             }
-
-            val seconds = (System.currentTimeMillis() - scanStart) / 1000
-            lastScanAborted = scanAborted
-            if (scanAborted) {
-                Diag.info("scan", "扫描超时中断：已读 ${out.size} 个，用时 ${seconds}s")
-            } else {
-                Diag.info("mtp", "枚举完成，共 ${out.size} 个文件，用时 ${seconds}s")
-            }
-            out.sortWith(compareByDescending<CameraFile> { it.modifiedSec }.thenByDescending { it.name })
-            out
         }
+
+        val seconds = (System.currentTimeMillis() - scanStart) / 1000
+        lastScanAborted = scanAborted
+        if (scanAborted) {
+            Diag.info("scan", "扫描超时中断：已读 ${out.size} 个，用时 ${seconds}s")
+        } else {
+            Diag.info("mtp", "枚举完成，共 ${out.size} 个文件，用时 ${seconds}s")
+        }
+        out.sortWith(compareByDescending<CameraFile> { it.modifiedSec }.thenByDescending { it.name })
+        return out
+    }
 
     /** 规范写法是父节点传 -1 取根；少数机型不支持，退化成取「全部对象」。 */
     private fun queryRoots(dev: MtpDevice): IntArray? {
@@ -215,8 +216,17 @@ object CameraHub {
         }
     }
 
-    private fun walkFiles(
-        dev: MtpDevice,
+    private sealed class ScanNode {
+        class FileNode(val file: CameraFile) : ScanNode()
+        class FolderNode(val name: String, val children: IntArray) : ScanNode()
+    }
+
+    /**
+     * 每个对象单独一次 withContext：读完一个对象就回到调用方线程，
+     * USB 线程空出来给缩略图/界面请求插队。整个扫描不能在 USB 线程上连跑，
+     * 否则缩略图要等整张卡扫完才出，用户看到的就是"预览不出来"。
+     */
+    private suspend fun walkFiles(
         handle: Int,
         depth: Int,
         seen: MutableSet<Int>,
@@ -233,62 +243,70 @@ object CameraHub {
             return
         }
 
-        // 每 25 个对象停一下给相机喘口气。
-        // 这里用阻塞 sleep 而不是协程 delay：扫描期间不把 USB 线程让给其它 MTP 请求插队。
+        // 在调用方线程（Main）上暂停，让界面刷新和已排队的缩略图请求有机会跑
         scanCount++
-        if (scanCount % 25 == 0) {
+        if (scanCount % 25 == 0) delay(2)
+
+        val node: ScanNode? = withContext(dispatcher) {
+            val dev = device
+            val sid = storageId
+            if (dev == null || sid == 0) return@withContext null
             try {
-                Thread.sleep(2)
-            } catch (e: InterruptedException) {
-                Thread.currentThread().interrupt()
+                val info = dev.getObjectInfo(handle)
+                if (info == null) {
+                    Diag.error("scan", "getObjectInfo(handle=$handle) 返回 null，跳过")
+                    return@withContext null
+                }
+                if (info.format == MtpConstants.FORMAT_ASSOCIATION) {
+                    if (depth >= 8) return@withContext null
+                    val children = dev.getObjectHandles(sid, 0, handle)
+                    if (children == null) {
+                        Diag.error("scan", "getObjectHandles(handle=$handle) 返回 null，跳过")
+                        return@withContext null
+                    }
+                    ScanNode.FolderNode(info.name ?: "?", children)
+                } else {
+                    val name = info.name ?: return@withContext null
+                    ScanNode.FileNode(
+                        CameraFile(
+                            handle = handle,
+                            name = name,
+                            size = info.compressedSize.toLong(),
+                            modifiedSec = info.dateModified.toLong(),
+                            width = info.imagePixWidth,
+                            height = info.imagePixHeight,
+                            kind = Formats.kindOf(name)
+                        )
+                    )
+                }
+            } catch (e: Exception) {
+                // 单个对象出错只记录并跳过，绝不中断整次扫卡
+                Diag.error("scan", "对象 handle=$handle 处理失败（上一个成功: $lastScanObject），跳过继续", e)
+                null
             }
         }
 
-        try {
-            val info = dev.getObjectInfo(handle)
-            if (info == null) {
-                Diag.error("scan", "getObjectInfo(handle=$handle) 返回 null，跳过")
-                return
-            }
-
-            if (info.format == MtpConstants.FORMAT_ASSOCIATION) {
-                if (depth >= 4) return
-                val children = dev.getObjectHandles(storageId, 0, handle)
-                if (children == null) {
-                    Diag.error("scan", "getObjectHandles(handle=$handle) 返回 null，跳过")
-                    return
+        when (node) {
+            is ScanNode.FileNode -> {
+                out.add(node.file)
+                lastScanObject = "${node.file.name}(handle=${node.file.handle})"
+                if (out.size % 200 == 0) {
+                    val seconds = (System.currentTimeMillis() - scanStart) / 1000
+                    Diag.info("scan", "已读 ${out.size} 个文件，用时 ${seconds}s，最近 $lastScanObject")
+                    if (onProgress != null) onProgress(ArrayList(out))
                 }
-                Diag.info("scan", "进入 ${info.name}（${children.size} 项）")
-                for (child in children.reversed()) {
+            }
+            is ScanNode.FolderNode -> {
+                Diag.info("scan", "进入 ${node.name}（${node.children.size} 项）")
+                for (child in node.children.reversed()) {
                     try {
-                        walkFiles(dev, child, depth + 1, seen, out, onProgress)
+                        walkFiles(child, depth + 1, seen, out, onProgress)
                     } catch (e: Exception) {
                         Diag.error("scan", "子对象 handle=$child 扫描异常，跳过继续", e)
                     }
                 }
-            } else {
-                val name = info.name ?: return
-                out.add(
-                    CameraFile(
-                        handle = handle,
-                        name = name,
-                        size = info.compressedSize.toLong(),
-                        modifiedSec = info.dateModified.toLong(),
-                        width = info.imagePixWidth,
-                        height = info.imagePixHeight,
-                        kind = Formats.kindOf(name)
-                    )
-                )
-                lastScanObject = "$name(handle=$handle)"
-                if (out.size % 200 == 0) {
-                    val seconds = (System.currentTimeMillis() - scanStart) / 1000
-                    Diag.info("scan", "已读 ${out.size} 个文件，用时 ${seconds}s，最近 ${lastScanObject}")
-                    if (onProgress != null) onProgress(ArrayList(out))
-                }
             }
-        } catch (e: Exception) {
-            // 单个对象出错只记录并跳过，绝不中断整次扫卡
-            Diag.error("scan", "对象 handle=$handle 处理失败（上一个成功: $lastScanObject），跳过继续", e)
+            null -> Unit
         }
     }
 
@@ -304,7 +322,7 @@ object CameraHub {
     }
 
     private fun collectHandles(dev: MtpDevice, handle: Int, depth: Int, out: MutableSet<Int>) {
-        if (depth > 4) return
+        if (depth > 8) return
         val children = try {
             dev.getObjectHandles(storageId, 0, handle)
         } catch (e: Exception) {
@@ -397,7 +415,7 @@ object CameraHub {
 
         // 最后一招：这台机器既不支持 GetThumb 也不支持 GetPartialObject 时，
         // 只能把整份文件读下来再抠预览。慢，但至少能出图，且只对「正在看」和「最新的一批」做。
-        if (allowFullDownload && fullDownloadBudget > 0 && f.size in 1L..MAX_FULL_THUMB_BYTES) {
+        if (allowFullDownload && f.kind != FileKind.VIDEO && fullDownloadBudget > 0 && f.size in 1L..MAX_FULL_THUMB_BYTES) {
             val ctx = app
             if (ctx != null) {
                 fullDownloadBudget--

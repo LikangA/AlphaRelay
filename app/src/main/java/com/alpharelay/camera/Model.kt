@@ -32,7 +32,8 @@ object Formats {
         "arw", "srf", "sr2", "dng", "cr2", "cr3", "nef", "raf", "orf", "rw2", "pef" -> FileKind.RAW
         "jpg", "jpeg", "jpe", "png", "tif", "tiff", "bmp", "webp" -> FileKind.JPEG
         "heic", "heif", "hif", "avif" -> FileKind.HEIF
-        "mp4", "mov", "mts", "m2ts", "avi", "mkv", "mpg", "mpeg", "xavc" -> FileKind.VIDEO
+        "mp4", "mov", "mts", "m2ts", "avi", "mkv", "mpg", "mpeg", "xavc",
+        "3gp", "3g2", "m4v", "ts", "webm", "wmv", "flv", "mxf" -> FileKind.VIDEO
         else -> FileKind.OTHER
     }
 
