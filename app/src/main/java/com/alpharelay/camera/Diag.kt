@@ -34,7 +34,11 @@ object Diag {
         val detail = if (e == null) {
             message
         } else {
-            "$message (${e.javaClass.simpleName}: ${e.message})"
+            val top = e.stackTrace.take(4).joinToString(" <- ") {
+                "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}"
+            }
+            val head = "$message (${e.javaClass.simpleName}: ${e.message})"
+            if (top.isEmpty()) head else "$head @ $top"
         }
         Log.e("AlphaRelay/$tag", detail, e)
         add("$tag: $detail")

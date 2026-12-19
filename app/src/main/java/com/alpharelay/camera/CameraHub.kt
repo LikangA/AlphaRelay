@@ -10,7 +10,6 @@ import android.os.ParcelFileDescriptor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -121,7 +120,11 @@ object CameraHub {
         var storages = readStorages(dev)
         var attempt = 0
         while (storages.isEmpty() && attempt < 6) {
-            delay(300)
+            try {
+                Thread.sleep(300)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
             storages = readStorages(dev)
             attempt++
         }
@@ -173,10 +176,18 @@ object CameraHub {
             scanAborted = false
             scanStart = System.currentTimeMillis()
             scanDeadline = scanStart + SCAN_BUDGET_MS
+            lastScanObject = ""
             Diag.info("scan", "开始扫卡：根节点 ${roots.size} 个")
             // handle 一般是按建档顺序递增的，倒着走能先碰到最新拍的那批，
             // 这样「边扫边显示」和「优先缓存新照片预览」都从最新的开始。
-            for (handle in roots.reversed()) walkFiles(dev, handle, 0, seen, out, onProgress)
+            for (handle in roots.reversed()) {
+                try {
+                    walkFiles(dev, handle, 0, seen, out, onProgress)
+                } catch (e: Exception) {
+                    // 一个根节点出问题不能拖垮整次扫描
+                    Diag.error("scan", "根节点 handle=$handle 扫描异常，跳过继续", e)
+                }
+            }
 
             val seconds = (System.currentTimeMillis() - scanStart) / 1000
             lastScanAborted = scanAborted
@@ -204,7 +215,7 @@ object CameraHub {
         }
     }
 
-    private suspend fun walkFiles(
+    private fun walkFiles(
         dev: MtpDevice,
         handle: Int,
         depth: Int,
@@ -222,46 +233,62 @@ object CameraHub {
             return
         }
 
-        // 每 25 个对象停一下：给相机喘口气，也让出 USB 线程响应界面上的缩略图请求。
-        // 索尼的 MTP 栈连续高频取 ObjectInfo 时容易不响应。
+        // 每 25 个对象停一下给相机喘口气。
+        // 这里用阻塞 sleep 而不是协程 delay：扫描期间不把 USB 线程让给其它 MTP 请求插队。
         scanCount++
-        if (scanCount % 25 == 0) delay(2)
-
-        val info = try {
-            dev.getObjectInfo(handle)
-        } catch (e: Exception) {
-            Diag.error("scan", "getObjectInfo(handle=$handle) 失败", e)
-            null
-        } ?: return
-
-        if (info.format == MtpConstants.FORMAT_ASSOCIATION) {
-            if (depth >= 4) return
-            val children = try {
-                dev.getObjectHandles(storageId, 0, handle)
-            } catch (e: Exception) {
-                Diag.error("scan", "getObjectHandles(handle=$handle) 失败", e)
-                null
-            } ?: return
-            Diag.info("scan", "进入 ${info.name}（${children.size} 项）")
-            for (child in children.reversed()) walkFiles(dev, child, depth + 1, seen, out, onProgress)
-        } else {
-            val name = info.name ?: return
-            out.add(
-                CameraFile(
-                    handle = handle,
-                    name = name,
-                    size = info.compressedSize.toLong(),
-                    modifiedSec = info.dateModified.toLong(),
-                    width = info.imagePixWidth,
-                    height = info.imagePixHeight,
-                    kind = Formats.kindOf(name)
-                )
-            )
-            if (out.size % 200 == 0) {
-                val seconds = (System.currentTimeMillis() - scanStart) / 1000
-                Diag.info("scan", "已读 ${out.size} 个文件，用时 ${seconds}s")
-                if (onProgress != null) onProgress(ArrayList(out))
+        if (scanCount % 25 == 0) {
+            try {
+                Thread.sleep(2)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
             }
+        }
+
+        try {
+            val info = dev.getObjectInfo(handle)
+            if (info == null) {
+                Diag.error("scan", "getObjectInfo(handle=$handle) 返回 null，跳过")
+                return
+            }
+
+            if (info.format == MtpConstants.FORMAT_ASSOCIATION) {
+                if (depth >= 4) return
+                val children = dev.getObjectHandles(storageId, 0, handle)
+                if (children == null) {
+                    Diag.error("scan", "getObjectHandles(handle=$handle) 返回 null，跳过")
+                    return
+                }
+                Diag.info("scan", "进入 ${info.name}（${children.size} 项）")
+                for (child in children.reversed()) {
+                    try {
+                        walkFiles(dev, child, depth + 1, seen, out, onProgress)
+                    } catch (e: Exception) {
+                        Diag.error("scan", "子对象 handle=$child 扫描异常，跳过继续", e)
+                    }
+                }
+            } else {
+                val name = info.name ?: return
+                out.add(
+                    CameraFile(
+                        handle = handle,
+                        name = name,
+                        size = info.compressedSize.toLong(),
+                        modifiedSec = info.dateModified.toLong(),
+                        width = info.imagePixWidth,
+                        height = info.imagePixHeight,
+                        kind = Formats.kindOf(name)
+                    )
+                )
+                lastScanObject = "$name(handle=$handle)"
+                if (out.size % 200 == 0) {
+                    val seconds = (System.currentTimeMillis() - scanStart) / 1000
+                    Diag.info("scan", "已读 ${out.size} 个文件，用时 ${seconds}s，最近 ${lastScanObject}")
+                    if (onProgress != null) onProgress(ArrayList(out))
+                }
+            }
+        } catch (e: Exception) {
+            // 单个对象出错只记录并跳过，绝不中断整次扫卡
+            Diag.error("scan", "对象 handle=$handle 处理失败（上一个成功: $lastScanObject），跳过继续", e)
         }
     }
 
@@ -409,6 +436,7 @@ object CameraHub {
     private var scanStart = 0L
     private var scanDeadline = 0L
     private var scanAborted = false
+    private var lastScanObject = ""
 
     /** 扫卡总预算；超过就带着已读到的结果返回，并把 lastScanAborted 置为 true。 */
     private const val SCAN_BUDGET_MS = 180_000L
